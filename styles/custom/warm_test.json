@@ -1,0 +1,10 @@
+{
+  "name": "warm_test",
+  "display_name": "暖调测试",
+  "params": {
+    "temperature": 25,
+    "saturation": -5,
+    "contrast": 0,
+    "highlights": -10
+  }
+}
