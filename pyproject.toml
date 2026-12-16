@@ -1,0 +1,26 @@
+[project]
+name = "photo-tool"
+version = "0.1.0"
+description = "尼康 Z30 照片自动筛选与修图工具"
+requires-python = ">=3.10"
+dependencies = [
+    "rawpy>=0.28",
+    "opencv-python",
+    "pillow>=13",
+    "numpy",
+    "color-fx",
+    "pyqt6",
+    "typer",
+    "rich",
+]
+
+[project.scripts]
+photo-tool = "photo_tool.cli:app"
+photo-tool-gui = "photo_tool.gui.app:main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
