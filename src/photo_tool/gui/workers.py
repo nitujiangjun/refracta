@@ -188,11 +188,12 @@ class ScanWorker(QThread):
     finished_all = pyqtSignal(int)
 
     def __init__(self, files: list[Path], thumb_size: int = 300,
-                 max_workers: Optional[int] = None):
+                 max_workers: Optional[int] = None, start_index: int = 0):
         super().__init__()
         self.files = files
         self.thumb_size = thumb_size
         self.max_workers = max_workers
+        self.start_index = start_index   # 追加导入时，回调 index 从这里开始偏移
         self._stop = False
 
     def stop(self):
@@ -216,7 +217,8 @@ class ScanWorker(QThread):
 
         total = len(self.files)
         workers = self.max_workers or min(4, max(1, (os.cpu_count() or 2) - 1))
-        tasks = [(i, str(p), self.thumb_size) for i, p in enumerate(self.files)]
+        tasks = [(i + self.start_index, str(p), self.thumb_size)
+                 for i, p in enumerate(self.files)]
         done = 0
         completed: set[int] = set()
         pool = None
@@ -253,10 +255,10 @@ class ScanWorker(QThread):
             for i, p in enumerate(self.files):
                 if self._stop:
                     break
-                if i in completed:
+                if (i + self.start_index) in completed:
                     continue
                 try:
-                    res = scan_one((i, str(p), self.thumb_size))
+                    res = scan_one((i + self.start_index, str(p), self.thumb_size))
                     if res:
                         self._emit_result(res)
                 except Exception:
@@ -812,3 +814,101 @@ class AITagWorker(QThread):
                 failed_count += 1
             self.progress.emit(i + 1, total)
         self.all_done.emit(applied, failed_count)
+
+
+# ============================================================
+# 线稿工作台：阶段计算 + AI 配色（全部后台跑，不阻塞界面）
+# ============================================================
+
+class SketchTaskWorker(QThread):
+    """跑一个可调用对象并把结果回传，线稿五个阶段共用。
+
+    每个阶段都是纯 numpy 计算（几百毫秒到几秒），放后台线程才不会卡界面；
+    阶段函数无副作用，因此结果可以直接回填到对话框的缓存里。
+    """
+
+    done = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, fn, *args, parent=None, **kwargs):
+        super().__init__(parent)
+        self._fn = fn
+        self._args = args
+        self._kwargs = kwargs
+
+    def run(self):
+        try:
+            self.done.emit(self._fn(*self._args, **self._kwargs))
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+class SketchPlanWorker(QThread):
+    """把当前画面 + 用户的对话要求发给 AI，换回一套调色板与线条/画风建议。"""
+
+    done = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+
+    def __init__(self, image_bytes: bytes, prompt: str, api_key: str,
+                 base_url: str, parent=None):
+        super().__init__(parent)
+        self._image = image_bytes
+        self._prompt = prompt
+        self._api_key = api_key
+        self._base_url = base_url
+
+    def run(self):
+        try:
+            from ..ai.deepseek import plan_sketch
+
+            self.done.emit(plan_sketch(self._image, self._prompt,
+                                       self._api_key, self._base_url))
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+class ImageGenWorker(QThread):
+    """调生图 API，回传若干张候选图字节（可能一次好几张，也可能空）。
+
+    请求体直接透传给 ai.imagegen.generate，界面只负责组装参数，
+    这样换服务商、换模型都不用改线程代码。
+    """
+
+    done = pyqtSignal(list)
+    failed = pyqtSignal(str)
+
+    def __init__(self, request: dict, parent=None):
+        super().__init__(parent)
+        self._request = dict(request)
+
+    def run(self):
+        try:
+            from ..ai.imagegen import generate
+
+            self.done.emit(generate(**self._request))
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+class SemanticWorker(QThread):
+    """让看图模型给色块贴语义标签（天空 / 植被 / 建筑 …）。"""
+
+    done = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+
+    def __init__(self, image_bytes: bytes, regions: list, api_key: str,
+                 base_url: str, parent=None):
+        super().__init__(parent)
+        self._image = image_bytes
+        self._regions = list(regions)
+        self._api_key = api_key
+        self._base_url = base_url
+
+    def run(self):
+        try:
+            from ..ai.deepseek import plan_semantics
+
+            self.done.emit(plan_semantics(self._image, self._regions,
+                                          self._api_key, self._base_url))
+        except Exception as e:
+            self.failed.emit(str(e))

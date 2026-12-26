@@ -1,14 +1,16 @@
 """缩略图卡片、多选网格与可缩放预览控件"""
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
-from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter, QPen, QPixmap, QRadialGradient
+from PyQt6.QtCore import QEvent, QMimeData, QPointF, QRectF, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QDrag, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient
 from PyQt6.QtWidgets import (
-    QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu,
     QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
+
+FlagType = Literal["pick", "reject", None]
 
 CARD_W = 186
 CARD_H = 210
@@ -17,7 +19,14 @@ IMG_H = 128
 
 
 class ThumbnailCard(QFrame):
-    """单张缩略图卡片"""
+    """单张缩略图卡片
+
+    视觉元素（叠加/嵌入）：
+      * 照片区左上角：AI 排名、旗标小三角
+      * 照片区左下角：AI 标签 chip
+      * 照片区底部：星级圆点条（5 点）
+      * 卡片底部行：文件名 · 废片角标 · 分数
+    """
 
     clicked = pyqtSignal(int)   # index
     double_clicked = pyqtSignal(int)
@@ -35,7 +44,7 @@ class ThumbnailCard(QFrame):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 6)
-        layout.setSpacing(6)
+        layout.setSpacing(4)
 
         # 图片区
         self.img_label = QLabel()
@@ -57,7 +66,7 @@ class ThumbnailCard(QFrame):
         self.tag_label.move(8, self._img_h - 26)
         self.tag_label.setVisible(False)
 
-        # 底部：文件名 + 废片角标 + 分数
+        # 底部：文件名 + 废片角标 + 分数 + 星级
         bottom = QHBoxLayout()
         bottom.setContentsMargins(2, 0, 2, 0)
         bottom.setSpacing(4)
@@ -78,8 +87,91 @@ class ThumbnailCard(QFrame):
 
         layout.addLayout(bottom)
 
+        # 星级条：独立一行（图片下方、文件名上方）
+        self.star_bar = _StarBar(self._img_w)
+        layout.addWidget(self.star_bar, 0, Qt.AlignmentFlag.AlignHCenter)
+
         self._selected = False
         self._marked = False
+        self._flag: FlagType = None
+        self._rating: int = 0
+
+    # ------------------------------------------------------------
+    # 旗标：左上角小三角（pick=琥珀金 / reject=暗房砖红）
+    # ------------------------------------------------------------
+
+    def set_flag(self, flag: FlagType):
+        self._flag = flag
+        self.setProperty("flag", flag or "none")
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.update()   # 触发 paintEvent 重绘三角
+
+    def flag(self) -> FlagType:
+        return self._flag
+
+    # ------------------------------------------------------------
+    # 星级：0–5，底部星条显示
+    # ------------------------------------------------------------
+
+    def set_rating(self, rating: int):
+        self._rating = max(0, min(5, int(rating)))
+        self.star_bar.set_rating(self._rating)
+        self.setProperty("rating", str(self._rating))
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def rating(self) -> int:
+        return self._rating
+
+    # ------------------------------------------------------------
+    # paintEvent：左上角画旗标小三角
+    # ------------------------------------------------------------
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._flag is None:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        # 三角尺寸随卡片类型缩放（胶片条窄，网格宽）
+        size = 10 if self._img_w <= 130 else 14
+        # 三角起点：卡片内容区域左上（layout margin 8 + 图片 margin 4）
+        px, py = 2, 2
+        if self._flag == "pick":
+            color = QColor("#d99a4a")       # ACCENT 琥珀金
+        else:  # reject
+            color = QColor("#f2555a")       # DANGER 暗房砖红
+        p.fillPath(
+            QPainterPath(
+                QPointF(px, py),
+                QPointF(px + size, py),
+                QPointF(px, py + size),
+            ),
+            color,
+        )
+
+    # ------------------------------------------------------------
+    # 选中 / 标记：保留既有接口
+    # ------------------------------------------------------------
+
+    def set_selected(self, selected: bool):
+        self._selected = selected
+        self.setProperty("selected", "true" if selected else "false")
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def set_marked(self, marked: bool):
+        """兼容旧的"废片"标记；reject 旗标已经表达同样含义。"""
+        self._marked = marked
+        self.mark_label.setVisible(marked)
+        self.setProperty("marked", "true" if marked else "false")
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    # ------------------------------------------------------------
+    # 既有：AI 排名 / 标签 / 分数
+    # ------------------------------------------------------------
 
     def set_thumbnail(self, qimage):
         pix = QPixmap.fromImage(qimage)
@@ -133,19 +225,6 @@ class ThumbnailCard(QFrame):
         self.style().unpolish(self)
         self.style().polish(self)
 
-    def set_selected(self, selected: bool):
-        self._selected = selected
-        self.setProperty("selected", "true" if selected else "false")
-        self.style().unpolish(self)
-        self.style().polish(self)
-
-    def set_marked(self, marked: bool):
-        self._marked = marked
-        self.mark_label.setVisible(marked)
-        self.setProperty("marked", "true" if marked else "false")
-        self.style().unpolish(self)
-        self.style().polish(self)
-
     def set_ai_rank(self, rank: int | None, reason: str = ""):
         """在照片左上角显示 AI 排名（从 1 开始），reason 作为悬浮提示"""
         if not rank or rank <= 0:
@@ -195,10 +274,46 @@ class ThumbnailCard(QFrame):
         super().mouseDoubleClickEvent(event)
 
 
+class _StarBar(QWidget):
+    """5 个小圆点组成的星级条（0–5 点亮）。"""
+
+    def __init__(self, width: int, parent=None):
+        super().__init__(parent)
+        self._rating = 0
+        self._w = width
+        # 圆点直径：卡片宽 170 时 5px；胶片条宽 122 时 4px
+        self._dot = 5 if width >= 160 else 4
+        self._gap = self._dot + 2
+        self.setFixedSize(width, self._dot + 4)
+
+    def set_rating(self, rating: int):
+        self._rating = max(0, min(5, int(rating)))
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        # 居中排 5 个点
+        total = 5 * self._dot + 4 * 2
+        x0 = (self._w - total) / 2
+        y = self._dot / 2 + 1
+        for i in range(5):
+            x = x0 + i * (self._dot + 2)
+            if i < self._rating:
+                p.setBrush(QColor("#d99a4a"))   # ACCENT 琥珀金
+                p.setPen(Qt.PenStyle.NoPen)
+            else:
+                p.setBrush(QColor("#3b3327"))   # BORDER 未点亮
+                p.setPen(Qt.PenStyle.NoPen)
+            p.drawEllipse(int(x), int(y), self._dot, self._dot)
+
+
 class ThumbnailGrid(QScrollArea):
     """自适应列数的缩略图网格，支持 Ctrl / Shift 多选"""
 
     card_clicked = pyqtSignal(int)
+    card_double_clicked = pyqtSignal(int)  # 双击卡片（图库模式：进入修图）
     selection_changed = pyqtSignal(list)
     navigate_requested = pyqtSignal(int)   # 滚轮翻片：+1 下一张 / -1 上一张
 
@@ -220,6 +335,8 @@ class ThumbnailGrid(QScrollArea):
         self._selected: set[int] = set()
         self._anchor: Optional[int] = None
         self._cols = 0
+        # 图库模式滚轮应当滚动网格；置 True 则滚轮翻片（与胶片条一致）
+        self.wheel_navigates = False
 
     # ---------------- 卡片管理 ----------------
 
@@ -236,6 +353,7 @@ class ThumbnailGrid(QScrollArea):
     def add_card(self, index: int, name: str) -> ThumbnailCard:
         card = ThumbnailCard(index, name)
         card.clicked.connect(self._on_card_clicked)
+        card.double_clicked.connect(self.card_double_clicked.emit)
         self._cards[index] = card
         self._order.append(index)
         self._relayout()
@@ -276,10 +394,12 @@ class ThumbnailGrid(QScrollArea):
             self._relayout()
 
     def reorder(self, ordered_ids: list[int]):
-        """按给定顺序重新排列卡片（不重建 widget，仅调整布局位置）"""
+        """按给定顺序重排；未提到的卡片保留在尾部，不会从视图中丢失"""
         if not ordered_ids:
             return
-        self._order = [i for i in ordered_ids if i in self._cards]
+        known = [i for i in ordered_ids if i in self._cards]
+        rest = [i for i in self._order if i not in set(known)]
+        self._order = known + rest
         self._relayout()
 
     def apply_ai_ranks(self, rank_map: dict[int, int],
@@ -364,7 +484,9 @@ class ThumbnailGrid(QScrollArea):
         self.select_single(index)
 
     def wheelEvent(self, event):
-        """普通滚轮翻到上一张/下一张；Shift+滚轮交给滚动条浏览。"""
+        """wheel_navigates=True 时滚轮翻片；False 交给滚动条浏览（图库模式）。"""
+        if not self.wheel_navigates:
+            return super().wheelEvent(event)
         if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
             return super().wheelEvent(event)
         dy = event.angleDelta().y()
@@ -376,6 +498,15 @@ class ThumbnailGrid(QScrollArea):
 
 class _FilmStripContainer(QWidget):
     """胶片条内容容器：上下边缘绘制齿孔，随内容一起滚动（像真实胶卷）"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._drop_line_x: Optional[int] = None   # 拖拽插入指示线的 x 坐标（container 坐标系）
+
+    def set_drop_line(self, x: Optional[int]):
+        if self._drop_line_x != x:
+            self._drop_line_x = x
+            self.update()
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -395,6 +526,12 @@ class _FilmStripContainer(QWidget):
                                           hole_w - 2, hole_h - 2), 1, 1)
                 x += hole_w + gap
 
+        # 拖拽排序的插入指示线
+        lx = self._drop_line_x
+        if lx is not None:
+            p.setPen(QPen(QColor("#d99a4a"), 2))
+            p.drawLine(lx, 10, lx, h - 10)
+
 
 class FilmstripView(QScrollArea):
     """横向胶片条（Lightroom 风格）：底部缩略图，支持 Ctrl / Shift 多选
@@ -405,17 +542,23 @@ class FilmstripView(QScrollArea):
     card_clicked = pyqtSignal(int)
     selection_changed = pyqtSignal(list)
     navigate_requested = pyqtSignal(int)   # 滚轮翻片：+1 下一张 / -1 上一张
+    order_changed = pyqtSignal()           # 拖拽 / 左右移后顺序变化
+    remove_requested = pyqtSignal(list)    # 请求从列表移除选中的 index（不删磁盘文件）
 
     CARD_W = 138
     CARD_H = 108
     IMG_W = 122
     IMG_H = 64
+    _MIME_INDEX = "application/x-photo-index"
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWidgetResizable(True)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setAcceptDrops(True)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._show_context_menu)
 
         self._container = _FilmStripContainer()
         self._row = QHBoxLayout(self._container)
@@ -429,6 +572,11 @@ class FilmstripView(QScrollArea):
         self._order: list[int] = []
         self._selected: set[int] = set()
         self._anchor: Optional[int] = None
+
+        # 拖拽排序状态
+        self._press_index: Optional[int] = None
+        self._press_pos: Optional[QPointF] = None
+        self._drag_index: Optional[int] = None
 
     # ---------------- 卡片管理 ----------------
 
@@ -446,6 +594,7 @@ class FilmstripView(QScrollArea):
         card = ThumbnailCard(index, name, width=self.CARD_W, height=self.CARD_H,
                              img_w=self.IMG_W, img_h=self.IMG_H)
         card.clicked.connect(self._on_card_clicked)
+        card.installEventFilter(self)
         self._cards[index] = card
         self._order.append(index)
         # 直接插到末尾 stretch 之前，避免每张都全量重排
@@ -478,9 +627,12 @@ class FilmstripView(QScrollArea):
         self._row.addStretch(1)
 
     def reorder(self, ordered_ids: list[int]):
+        """按给定顺序重排；未提到的卡片保留在尾部，不会从胶片条丢失"""
         if not ordered_ids:
             return
-        self._order = [i for i in ordered_ids if i in self._cards]
+        known = [i for i in ordered_ids if i in self._cards]
+        rest = [i for i in self._order if i not in set(known)]
+        self._order = known + rest
         self._relayout()
 
     def apply_ai_ranks(self, rank_map: dict[int, int],
@@ -573,6 +725,163 @@ class FilmstripView(QScrollArea):
             return super().wheelEvent(event)
         self.navigate_requested.emit(1 if dy < 0 else -1)
         event.accept()
+
+    # ---------------- 拖拽排序 ----------------
+
+    def eventFilter(self, obj, event):
+        if isinstance(obj, ThumbnailCard):
+            t = event.type()
+            if t == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                self._press_index = obj.index
+                self._press_pos = event.globalPosition()
+                self._drag_index = None
+            elif (t == QEvent.Type.MouseMove
+                  and self._press_index is not None
+                  and self._drag_index is None
+                  and event.buttons() & Qt.MouseButton.LeftButton):
+                dist = (event.globalPosition() - self._press_pos).manhattanLength()
+                if dist >= max(8, QApplication.startDragDistance()):
+                    self._start_drag(obj)
+                    return True
+            elif t == QEvent.Type.MouseButtonRelease:
+                self._press_index = None
+                self._press_pos = None
+                self._drag_index = None
+        return super().eventFilter(obj, event)
+
+    def _start_drag(self, card: ThumbnailCard):
+        self._drag_index = card.index
+        drag = QDrag(card)
+        mime = QMimeData()
+        mime.setData(self._MIME_INDEX, str(card.index).encode())
+        drag.setMimeData(mime)
+        pm = card.grab()
+        if not pm.isNull():
+            drag.setPixmap(pm.scaledToWidth(110, Qt.TransformationMode.SmoothTransformation))
+            drag.setHotSpot(pm.rect().center())
+        drag.exec(Qt.DropAction.MoveAction)
+
+    def _container_pos(self, viewport_pos) -> QPointF:
+        return QPointF(self._container.mapFromParent(viewport_pos))
+
+    def _drop_target_pos(self, cx: float) -> int:
+        """鼠标 x（container 坐标）对应在 _order 中应插入的位置 0..len。"""
+        for pos, idx in enumerate(self._order):
+            card = self._cards.get(idx)
+            if card is None or card.isHidden():
+                continue
+            if card.x() + card.width() / 2 > cx:
+                return pos
+        return len(self._order)
+
+    def _line_x_for_target(self, target: int) -> Optional[int]:
+        n = len(self._order)
+        if n == 0:
+            return None
+        if target <= 0:
+            card = self._cards.get(self._order[0])
+            return (card.x() - 2) if card is not None else None
+        if target >= n:
+            card = self._cards.get(self._order[-1])
+            return (card.x() + card.width() + 2) if card is not None else None
+        card = self._cards.get(self._order[target])
+        return (card.x() - 2) if card is not None else None
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasFormat(self._MIME_INDEX):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if not event.mimeData().hasFormat(self._MIME_INDEX):
+            event.ignore()
+            return
+        cpos = self._container_pos(event.position().toPoint())
+        target = self._drop_target_pos(cpos.x())
+        self._container.set_drop_line(self._line_x_for_target(target))
+        event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event):
+        self._container.set_drop_line(None)
+        event.accept()
+
+    def dropEvent(self, event):
+        self._container.set_drop_line(None)
+        mime = event.mimeData()
+        if not mime.hasFormat(self._MIME_INDEX):
+            event.ignore()
+            return
+        try:
+            idx = int(bytes(mime.data(self._MIME_INDEX)).decode())
+        except ValueError:
+            event.ignore()
+            return
+        cpos = self._container_pos(event.position().toPoint())
+        target = self._drop_target_pos(cpos.x())
+        self._move_to(idx, target)
+        self._drag_index = None
+        self._press_index = None
+        event.acceptProposedAction()
+
+    def _move_to(self, idx: int, target_pos: int):
+        if idx not in self._order:
+            return
+        old_pos = self._order.index(idx)
+        self._order.remove(idx)
+        if target_pos > old_pos:
+            target_pos -= 1
+        target_pos = max(0, min(target_pos, len(self._order)))
+        self._order.insert(target_pos, idx)
+        self._relayout()
+        self.select_single(idx)
+        self.ensure_visible(idx)
+        self.order_changed.emit()
+
+    def move_card(self, idx: int, direction: int):
+        """右键菜单：左移(-1) / 右移(+1)一格。"""
+        if idx not in self._order:
+            return
+        pos = self._order.index(idx)
+        new_pos = pos + direction
+        if 0 <= new_pos < len(self._order):
+            self._order[pos], self._order[new_pos] = self._order[new_pos], self._order[pos]
+            self._relayout()
+            self.ensure_visible(idx)
+            self.order_changed.emit()
+
+    # ---------------- 右键菜单 ----------------
+
+    def _index_at(self, viewport_pos) -> Optional[int]:
+        cpos = self._container.mapFromParent(viewport_pos)
+        for idx, card in self._cards.items():
+            if not card.isHidden() and card.geometry().contains(cpos):
+                return idx
+        return None
+
+    def _show_context_menu(self, pos):
+        idx = self._index_at(pos)
+        if idx is not None and idx not in self._selected:
+            self.select_single(idx)
+        sel = self.selected_indices()
+
+        menu = QMenu(self)
+        act_left = menu.addAction("← 左移")
+        act_right = menu.addAction("→ 右移")
+        act_left.setEnabled(idx is not None)
+        act_right.setEnabled(idx is not None)
+        menu.addSeparator()
+        label = f"✕ 从列表移除（{len(sel)} 张）" if sel else "✕ 从列表移除"
+        act_remove = menu.addAction(label)
+        act_remove.setEnabled(bool(sel))
+
+        chosen = menu.exec(self.viewport().mapToGlobal(pos))
+        if chosen == act_left and idx is not None:
+            self.move_card(idx, -1)
+        elif chosen == act_right and idx is not None:
+            self.move_card(idx, 1)
+        elif chosen == act_remove and sel:
+            self.remove_requested.emit(sel)
 
 
 # ============================================================

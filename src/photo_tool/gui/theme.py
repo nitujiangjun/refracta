@@ -144,6 +144,74 @@ QPushButton#MiniBtn:checked {{
     color: {ACCENT};
 }}
 
+/* ============ 模式切换（图库 / 修图） ============ */
+QPushButton#ModeBtn {{
+    background-color: {BG_CARD};
+    border: 1px solid {BORDER};
+    border-radius: 6px;
+    padding: 7px 16px;
+    font-weight: 700;
+    color: {TEXT_SUB};
+}}
+QPushButton#ModeBtn:hover {{
+    background-color: {BG_HOVER};
+    border-color: #4a4033;
+    color: {TEXT_MAIN};
+}}
+QPushButton#ModeBtn:checked {{
+    background-color: {ACCENT};
+    border: 1px solid {ACCENT};
+    color: #1c1408;
+}}
+
+/* ============ 图库筛选条 ============ */
+QFrame#GalleryFilterBar {{
+    background-color: {BG_PANEL};
+    border-bottom: 1px solid {BORDER};
+}}
+
+/* ============ 线稿工作台 ============ */
+QFrame#StepRail {{
+    background-color: {BG_PANEL};
+    border-right: 1px solid {BORDER};
+}}
+QListWidget#StepList {{
+    background: transparent;
+    border: none;
+    outline: none;
+}}
+QListWidget#StepList::item {{
+    color: {TEXT_SUB};
+    padding: 9px 10px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+}}
+QListWidget#StepList::item:hover {{
+    background-color: {BG_HOVER};
+    color: {TEXT_MAIN};
+}}
+QListWidget#StepList::item:selected {{
+    background-color: {BG_CARD};
+    border: 1px solid {BORDER};
+    color: {ACCENT};
+    font-weight: 600;
+}}
+QLabel#SketchPreview {{
+    background-color: {BG_SUNKEN};
+    border: 1px solid {BORDER};
+    border-radius: 8px;
+    color: {TEXT_DIM};
+}}
+QPlainTextEdit {{
+    background-color: {BG_CARD};
+    border: 1px solid {BORDER};
+    border-radius: 6px;
+    padding: 6px;
+    color: {TEXT_MAIN};
+    selection-background-color: {ACCENT};
+    selection-color: #1c1408;
+}}
+
 /* ============ 折叠分组 ============ */
 QWidget#SectionHead {{
     background: transparent;
@@ -439,6 +507,16 @@ QFrame#ThumbCard[selected="true"] {{
 }}
 QFrame#ThumbCard[blurry="true"] {{
     border: 1px solid rgba(242, 85, 90, 0.45);
+}}
+/* reject 旗标：整体降饱和 */
+QFrame#ThumbCard[flag="reject"] {{
+    filter: grayscale(0.35);
+    opacity: 0.75;
+}}
+/* pick 旗标：边框高亮 */
+QFrame#ThumbCard[flag="pick"] {{
+    border: 1px solid {ACCENT};
+    border-left-width: 0;  /* 左上三角已占视觉重心，避免左侧重叠 */
 }}
 QFrame#ThumbCard[marked="true"] {{
     border: 1px solid {DANGER};

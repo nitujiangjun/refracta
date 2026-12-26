@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import urllib.error
 import urllib.request
 
@@ -390,3 +391,148 @@ def _parse_ranking(text: str, n: int) -> dict:
             if 0 <= ki < n and v:
                 reasons[ki] = str(v).strip()
     return {"order": order, "reasons": reasons}
+
+
+# ============================================================
+# 线稿上色：根据对话需求给出一套调色板 + 线条/画风建议
+# ============================================================
+
+_SKETCH_LINE_STYLES = ("pencil", "ink", "woodcut")
+_SKETCH_PAINT_STYLES = ("watercolor", "marker", "cel", "screen")
+
+_SKETCH_SYSTEM = """你是插画上色师。用户会把一张照片先变成线稿，再按调色板重新上色。
+请根据画面内容和用户的要求，给出这套线稿的配色方案。
+
+输出要求（非常重要）：
+1. 只输出一个 JSON 对象，不要任何解释、不要 markdown 代码围栏。
+2. 结构固定为：
+   {"palette": ["#RRGGBB", ...], "line_style": "pencil|ink|woodcut", "paint_style": "watercolor|marker|cel|screen", "reason": "一句话说明"}
+3. palette 给 4~6 个颜色，必须严格按亮度从暗到亮排序：
+   - 最前面 1~2 个用于画面最暗处（阴影、暗部、深色物体）；
+   - 中间用于主体与中间调；
+   - 最后 1~2 个用于亮部，会直接铺到天空、高光、白墙这类最亮的区域。
+   所以用户说“天空用灰紫”，就要把灰紫放在最后那一格，而不是最前面。
+4. 配色要成组、克制：同一画面色相不超过三组，避免荧光色、纯黑、纯白。
+5. line_style：pencil 铅笔速写 / ink 墨线 / woodcut 木刻，按题材挑最合适的。
+6. paint_style：watercolor 水彩 / marker 马克笔 / cel 赛璐璐 / screen 丝网印。
+7. reason 用一句中文说明配色思路，不超过 30 字。"""
+
+
+def plan_sketch(image_bytes: bytes, prompt: str, api_key: str, base_url: str,
+                timeout: float = 40.0) -> dict:
+    """给线稿上色出方案，返回 {"palette":[...], "line_style":..., "paint_style":..., "reason":...}。"""
+    prompt = (prompt or "").strip() or "按画面气质给一套协调的配色"
+    user_text = f"上色要求：{prompt}\n请按要求输出 JSON。"
+    content = _image_chat(image_bytes, _SKETCH_SYSTEM, user_text,
+                          api_key, base_url, 700, 0.5, timeout)
+    return _parse_sketch_plan(content)
+
+
+def _parse_sketch_plan(text: str) -> dict:
+    data = _extract_json(text)
+    if not isinstance(data, dict):
+        raise RuntimeError(f"AI 返回无法解析为 JSON：{text[:200]}")
+
+    colors: list[str] = []
+    for c in data.get("palette") or []:
+        s = str(c).strip().upper()
+        if not s.startswith("#"):
+            s = "#" + s
+        if re.fullmatch(r"#[0-9A-F]{6}", s) and s not in colors:
+            colors.append(s)
+    if len(colors) < 2:
+        raise RuntimeError(f"AI 未给出有效色板：{text[:200]}")
+    colors = sorted(colors, key=_hex_luma)[:6]
+
+    line = str(data.get("line_style") or "").strip().lower()
+    if line not in _SKETCH_LINE_STYLES:
+        line = "pencil"
+    paint = str(data.get("paint_style") or "").strip().lower()
+    if paint not in _SKETCH_PAINT_STYLES:
+        paint = "watercolor"
+    reason = str(data.get("reason") or "").strip()[:40]
+    return {"palette": colors, "line_style": line,
+            "paint_style": paint, "reason": reason}
+
+
+def _hex_luma(value: str) -> float:
+    s = value.lstrip("#")
+    r, g, b = int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+    return r * 0.299 + g * 0.587 + b * 0.114
+
+
+# ============================================================
+# 线稿语义分区：给每个色块贴上"这块是什么"的标签
+# ============================================================
+
+# 与 sketch.SEMANTIC_CLASSES 对齐；这里独立声明，避免 ai 层依赖图像算法层
+_SEMANTIC_KEYS = ("sky", "vegetation", "water", "building", "road",
+                  "person", "other")
+
+_SEMANTICS_SYSTEM = """你在给照片做语义分区标注。用户会给一张缩略图，以及这张照片被压成的若干色块清单（编号、平均色、面积占比、所在位置）。
+请给每个色块贴一个语义类别，只能从下面选：
+- sky 天空
+- vegetation 植被（树木、草地、花丛）
+- water 水体（河、湖、海、水面、积水）
+- building 建筑（房屋、墙面、屋檐、桥、栏杆这类人工结构）
+- road 道路（路面、地砖、广场地面）
+- person 人物
+- other 其他或看不出
+
+输出要求（非常重要）：
+1. 只输出一个 JSON 对象，不要解释、不要 markdown 代码围栏。
+2. 结构固定为：
+   {"regions": [{"id": 0, "class": "sky"}, {"id": 1, "class": "vegetation"}]}
+3. 清单里每个编号都必须出现一次，不能编造编号，也不能漏。
+4. 拿不准就用 other，不要硬猜。"""
+
+
+def plan_semantics(image_bytes: bytes, regions: list[dict], api_key: str,
+                   base_url: str, timeout: float = 40.0) -> dict:
+    """给每个色块贴语义标签，返回 {色块编号: 类别}。
+
+    regions 只传必要信息（id / rgb / area / cy），让模型看得懂又省 token。
+    返回的类别一定落在 _SEMANTIC_KEYS 内，编号一定来自入参。
+    """
+    lines = []
+    for r in regions:
+        cy = float(r.get("cy", 0.5))
+        pos = "上部" if cy < 0.38 else ("中部" if cy < 0.68 else "下部")
+        lines.append(
+            f'- #{int(r["id"])}：平均色 {r.get("rgb", "")}，'
+            f'面积 {float(r.get("area", 0.0)) * 100:.0f}%，位置{pos}')
+    catalog = "\n".join(lines) or "（没有色块）"
+    user_text = (f"这张画面的色块清单：\n{catalog}\n"
+                 "请给每个色块贴语义标签，按要求输出 JSON。")
+    content = _image_chat(image_bytes, _SEMANTICS_SYSTEM, user_text,
+                          api_key, base_url, 800, 0.2, timeout)
+    return _parse_semantics(content, {int(r["id"]) for r in regions})
+
+
+def _parse_semantics(text: str, ids: set) -> dict:
+    data = _extract_json(text)
+    if not isinstance(data, dict):
+        raise RuntimeError(f"AI 返回无法解析为 JSON：{text[:200]}")
+
+    raw = data.get("regions")
+    pairs: list[tuple] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                pairs.append((item.get("id"),
+                              item.get("class") or item.get("label")))
+    if not pairs:                       # 兼容 {"0": "sky", "1": "road"}
+        pairs = list(data.items())
+
+    out: dict[int, str] = {}
+    for key, value in pairs:
+        try:
+            cid = int(key)
+        except (TypeError, ValueError):
+            continue
+        cls = str(value or "").strip().lower()
+        if cid in ids and cls in _SEMANTIC_KEYS:
+            out[cid] = cls
+    if not out:
+        raise RuntimeError(f"AI 未给出可用的语义标签：{text[:200]}")
+    return out

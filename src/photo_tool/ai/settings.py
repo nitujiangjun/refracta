@@ -33,3 +33,67 @@ def get_base_url() -> str:
 
 def set_base_url(url: str) -> None:
     _settings().setValue("ai/deepseek_base_url", url or DEFAULT_BASE_URL)
+
+
+# ============================================================
+# 生图服务商（按服务商分别存 Key / Base URL / 模型，切换不互相覆盖）
+# ============================================================
+
+def get_image_provider() -> str:
+    return str(_settings().value("ai/image_provider", "") or "")
+
+
+def set_image_provider(provider: str) -> None:
+    _settings().setValue("ai/image_provider", provider or "")
+
+
+def _image_value(provider: str, field: str) -> str:
+    return str(_settings().value(f"ai/image/{provider}/{field}", "") or "")
+
+
+def _set_image_value(provider: str, field: str, value: str) -> None:
+    _settings().setValue(f"ai/image/{provider}/{field}", value or "")
+
+
+def get_image_key(provider: str) -> str:
+    return _image_value(provider, "key")
+
+
+def set_image_key(provider: str, key: str) -> None:
+    _set_image_value(provider, "key", key)
+
+
+def get_image_base_url(provider: str) -> str:
+    """返回用户填的 Base URL；空串表示用适配层里的默认值。"""
+    return _image_value(provider, "base_url")
+
+
+def set_image_base_url(provider: str, url: str) -> None:
+    _set_image_value(provider, "base_url", url)
+
+
+def get_image_model(provider: str) -> str:
+    return _image_value(provider, "model")
+
+
+def set_image_model(provider: str, model: str) -> None:
+    _set_image_value(provider, "model", model)
+
+
+def get_image_size() -> str:
+    return str(_settings().value("ai/image_size", "") or "")
+
+
+def set_image_size(size: str) -> None:
+    _settings().setValue("ai/image_size", size or "")
+
+
+def get_image_count() -> int:
+    try:
+        return int(_settings().value("ai/image_count", 2))
+    except (TypeError, ValueError):
+        return 2
+
+
+def set_image_count(count: int) -> None:
+    _settings().setValue("ai/image_count", int(count))

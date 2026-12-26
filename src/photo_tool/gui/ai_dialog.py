@@ -3,11 +3,12 @@ from __future__ import annotations
 
 from PyQt6.QtCore import QThread, pyqtSignal
 from PyQt6.QtWidgets import (
-    QCheckBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton,
     QVBoxLayout,
 )
 
+from ..ai import imagegen
 from ..ai import settings as ai_settings
 from ..ai.deepseek import FIELD_LABELS
 from .theme import QSS
@@ -32,20 +33,24 @@ class _PingWorker(QThread):
 
 
 class AISettingsDialog(QDialog):
-    """DeepSeek API Key 设置（Password 回显，本机 QSettings 持久化）。"""
+    """AI 设置：看图模型（DeepSeek）与生图服务商分两组，Key 都只存本机。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("AI 设置")
-        self.setMinimumWidth(420)
+        self.setMinimumWidth(470)
         self.setStyleSheet(QSS)
 
         v = QVBoxLayout(self)
         v.setContentsMargins(18, 16, 18, 16)
-        v.setSpacing(10)
+        v.setSpacing(8)
 
-        tip = QLabel("填入 DeepSeek API Key，即可使用「AI 建议」功能。\n"
-                     "Key 只保存在本机，不会上传或写入代码。")
+        # ---------- 看图模型：DeepSeek ----------
+        head = QLabel("看图模型（DeepSeek）")
+        head.setObjectName("SideTitle")
+        v.addWidget(head)
+
+        tip = QLabel("用于 AI 建议、指令修图、打标签、出配色。Key 只保存在本机。")
         tip.setObjectName("HintText")
         tip.setWordWrap(True)
         v.addWidget(tip)
@@ -62,6 +67,7 @@ class AISettingsDialog(QDialog):
         row.addWidget(self.show_cb)
         row.addStretch(1)
         self.test_btn = QPushButton("测试连接")
+        self.test_btn.setObjectName("ToolBtn")
         self.test_btn.clicked.connect(self._test)
         row.addWidget(self.test_btn)
         v.addLayout(row)
@@ -70,6 +76,64 @@ class AISettingsDialog(QDialog):
         self.url_edit = QLineEdit(ai_settings.get_base_url())
         v.addWidget(self.url_edit)
 
+        # ---------- 生图服务商 ----------
+        v.addSpacing(10)
+        gen_head = QLabel("生图服务商（线稿第 ③ 步可选）")
+        gen_head.setObjectName("SideTitle")
+        v.addWidget(gen_head)
+
+        gen_tip = QLabel("填好任意一家即可在「线稿工作台」用 AI 重新上色；"
+                         "留空的 Base URL / 模型会用内置默认值。按张计费，请留意张数。")
+        gen_tip.setObjectName("HintText")
+        gen_tip.setWordWrap(True)
+        v.addWidget(gen_tip)
+
+        v.addWidget(QLabel("服务商"))
+        self.gen_combo = QComboBox()
+        for profile in imagegen.profiles():
+            self.gen_combo.addItem(profile.name, profile.key)
+        self.gen_combo.currentIndexChanged.connect(self._on_provider_changed)
+        v.addWidget(self.gen_combo)
+
+        v.addWidget(QLabel("API Key"))
+        self.gen_key_edit = QLineEdit()
+        self.gen_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.gen_key_edit.setPlaceholderText("生图服务商的 Key")
+        v.addWidget(self.gen_key_edit)
+
+        v.addWidget(QLabel("Base URL（留空用服务商默认）"))
+        self.gen_url_edit = QLineEdit()
+        v.addWidget(self.gen_url_edit)
+
+        v.addWidget(QLabel("模型（留空用默认）"))
+        self.gen_model_edit = QLineEdit()
+        v.addWidget(self.gen_model_edit)
+
+        size_row = QHBoxLayout()
+        size_row.setSpacing(8)
+        size_row.addWidget(QLabel("尺寸"))
+        self.gen_size_combo = QComboBox()
+        self.gen_size_combo.setEditable(True)
+        size_row.addWidget(self.gen_size_combo, 1)
+        size_row.addWidget(QLabel("候选张数"))
+        self.gen_count_combo = QComboBox()
+        for i in range(1, imagegen.MAX_COUNT + 1):
+            self.gen_count_combo.addItem(f"{i} 张", i)
+        size_row.addWidget(self.gen_count_combo)
+        v.addLayout(size_row)
+
+        provider = ai_settings.get_image_provider() or imagegen.DEFAULT_PROVIDER
+        idx = self.gen_combo.findData(provider)
+        self.gen_combo.setCurrentIndex(max(0, idx))
+        self._load_provider(self.gen_combo.currentData())
+        count = ai_settings.get_image_count()
+        self.gen_count_combo.setCurrentIndex(
+            max(0, self.gen_count_combo.findData(count)))
+        size = ai_settings.get_image_size()
+        if size:
+            self.gen_size_combo.setCurrentText(size)
+
+        # ---------- 底部按钮 ----------
         v.addSpacing(6)
         btns = QHBoxLayout()
         btns.addStretch(1)
@@ -86,9 +150,29 @@ class AISettingsDialog(QDialog):
         self._worker: _PingWorker | None = None
 
     def _toggle_visible(self, checked: bool):
-        self.key_edit.setEchoMode(
-            QLineEdit.EchoMode.Normal if checked
-            else QLineEdit.EchoMode.Password)
+        mode = (QLineEdit.EchoMode.Normal if checked
+                else QLineEdit.EchoMode.Password)
+        self.key_edit.setEchoMode(mode)
+        self.gen_key_edit.setEchoMode(mode)
+
+    def _on_provider_changed(self, _index: int):
+        """切换服务商时把这个服务商存过的配置调出来，避免张冠李戴。"""
+        self._load_provider(self.gen_combo.currentData())
+
+    def _load_provider(self, provider: str):
+        profile = imagegen.profile_for(provider)
+        self.gen_key_edit.setText(ai_settings.get_image_key(provider))
+        self.gen_url_edit.setText(ai_settings.get_image_base_url(provider))
+        self.gen_url_edit.setPlaceholderText(profile.base_url)
+        self.gen_model_edit.setText(ai_settings.get_image_model(provider))
+        self.gen_model_edit.setPlaceholderText(profile.model)
+
+        self.gen_size_combo.clear()
+        for size in profile.sizes:
+            self.gen_size_combo.addItem(size, size)
+        stored = ai_settings.get_image_size()
+        if stored:
+            self.gen_size_combo.setCurrentText(stored)
 
     def _test(self):
         key = self.key_edit.text().strip()
@@ -113,6 +197,14 @@ class AISettingsDialog(QDialog):
     def _save(self):
         ai_settings.set_api_key(self.key_edit.text().strip())
         ai_settings.set_base_url(self.url_edit.text().strip())
+
+        provider = self.gen_combo.currentData() or imagegen.DEFAULT_PROVIDER
+        ai_settings.set_image_provider(provider)
+        ai_settings.set_image_key(provider, self.gen_key_edit.text().strip())
+        ai_settings.set_image_base_url(provider, self.gen_url_edit.text().strip())
+        ai_settings.set_image_model(provider, self.gen_model_edit.text().strip())
+        ai_settings.set_image_size(self.gen_size_combo.currentText().strip())
+        ai_settings.set_image_count(self.gen_count_combo.currentData() or 2)
         self.accept()
 
 

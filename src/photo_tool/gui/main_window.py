@@ -10,11 +10,12 @@ from pathlib import Path
 from typing import Optional
 
 from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QColor, QKeySequence, QShortcut
+from PyQt6.QtGui import QAction, QColor, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
-    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
-    QProgressBar, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+    QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+    QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from ..adjust import DEFAULT_CURVE, AdjustParams
@@ -23,7 +24,7 @@ from ..styles import StyleRegistry
 from .develop import DevelopDialog
 from .panel import CurveEditor, HistogramView, Section, SliderRow
 from .theme import QSS
-from .widgets import FilmstripView, ZoomImageLabel
+from .widgets import FilmstripView, ThumbnailGrid, ZoomImageLabel
 from .workers import (AIBatchWorker, AICommandWorker, AIRankWorker,
                       AISuggestWorker, AITagWorker, AutoAdjustWorker,
                       ExportWorker, PreviewWorker, RenderJob, ScanWorker,
@@ -31,6 +32,7 @@ from .workers import (AIBatchWorker, AICommandWorker, AIRankWorker,
 from ..ai import settings as ai_settings
 from .ai_dialog import (AiRankResultDialog, AICommandDialog, AiSuggestDialog,
                         AISettingsDialog)
+from .sketch_dialog import SketchDialog
 
 
 # (字段, 显示名, 滑杆下限, 上限, 默认, 数值缩放, 显示格式)
@@ -83,8 +85,8 @@ class MainWindow(QMainWindow):
         self.registry = StyleRegistry(styles_root)
 
         self.files: list[Path] = []
-        self.items: dict[int, dict] = {}       # index → {path, score, blurry, issues, meta}
-        self.marked: set[int] = set()          # 已标记的废片 index
+        self.items: dict[int, dict] = {}       # index → {path, score, blurry, issues, meta, flag, rating}
+        self.marked: set[int] = set()          # 已标记的废片 index（兼容旧的 reject 旗标）
         self.adjusts: dict[int, AdjustParams] = {}
         self.current_index: Optional[int] = None
         self.input_dir: Optional[Path] = None
@@ -105,6 +107,7 @@ class MainWindow(QMainWindow):
         self._full_size = 1700
 
         self.scan_worker: Optional[ScanWorker] = None
+        self._scan_append = False                # 本次扫描是否为追加导入（不触发自动排序）
         self.export_worker: Optional[ExportWorker] = None
         self._ai_worker: Optional[AISuggestWorker] = None
         self._ai_request_index: Optional[int] = None
@@ -115,6 +118,7 @@ class MainWindow(QMainWindow):
         self._ai_tag_worker: Optional[AITagWorker] = None
         self._tag_filter: str = ""
         self._batch_reasons: list[str] = []
+        self.mode = "gallery"     # "gallery" 图库挑选 / "develop" 单张修图
 
         self._preview_timer = QTimer()
         self._preview_timer.setSingleShot(True)
@@ -162,16 +166,22 @@ class MainWindow(QMainWindow):
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
-        body.addWidget(self._build_left_panel())
+        self.left_panel = self._build_left_panel()
+        self.right_panel = self._build_right_panel()
+        body.addWidget(self.left_panel)
         body.addWidget(self._build_center(), 1)
-        body.addWidget(self._build_right_panel())
+        body.addWidget(self.right_panel)
 
         host = QWidget()
         host.setLayout(body)
         root.addWidget(host, 1)
 
-        root.addWidget(self._build_filmstrip())
+        self.filmstrip_frame = self._build_filmstrip()
+        root.addWidget(self.filmstrip_frame)
         root.addWidget(self._build_statusbar())
+
+        # 按初始模式（图库）应用面板显隐
+        self._apply_mode_visibility()
 
     # ---------------- 顶部工具栏 ----------------
 
@@ -196,6 +206,34 @@ class MainWindow(QMainWindow):
         line.setFixedHeight(22)
         return line
 
+    # ---------------- 菜单按钮（导入 / AI 功能集合） ----------------
+
+    @staticmethod
+    def _menu_action(menu: QMenu, text: str, tip: str, slot,
+                     shortcut: str = "") -> QAction:
+        act = QAction(text, menu)
+        act.setToolTip(tip)
+        if shortcut:
+            act.setShortcut(QKeySequence(shortcut))
+        act.triggered.connect(lambda: slot())
+        menu.addAction(act)
+        return act
+
+    def _build_import_menu(self):
+        menu = QMenu(self.open_btn)
+        self._menu_action(menu, "📁 打开文件夹…   (Ctrl+O)", "选择 NEF 所在目录",
+                          self._choose_folder)
+        menu.addSeparator()
+        self._menu_action(menu, "🖼 导入文件…   (Ctrl+I)",
+                          "选择一张或多张照片导入（可重复导入，追加到列表）",
+                          self._choose_files)
+        self.open_btn.setMenu(menu)
+
+    def _show_import_menu(self):
+        menu = self.open_btn.menu()
+        if menu is not None:
+            menu.exec(self.open_btn.mapToGlobal(self.open_btn.rect().bottomLeft()))
+
     def _build_toolbar(self) -> QFrame:
         bar = QFrame()
         bar.setObjectName("TopBar")
@@ -204,7 +242,7 @@ class MainWindow(QMainWindow):
         outer.setContentsMargins(14, 8, 14, 8)
         outer.setSpacing(6)
 
-        # ---- 第一行：文件 / 一键修图 / AI 能力 ----
+        # ---- 第一行（共用）：模式 / 导入 / 各模式核心能力 / 设置 ----
         row1 = QHBoxLayout()
         row1.setSpacing(7)
 
@@ -219,51 +257,77 @@ class MainWindow(QMainWindow):
         row1.addLayout(title)
         row1.addSpacing(10)
 
-        self.open_btn = self._tool_btn("打开文件夹", "选择 NEF 所在目录（Ctrl+O）",
-                                      self._choose_folder)
+        # 模式切换（LR：图库 G / 修图 D）
+        # 注意：不能用 _tool_btn(checkable=True)——它连的是 toggled，程序里
+        # setChecked 也会触发并造成 _set_mode 互相递归；clicked 只响应用户点击。
+        self.gallery_btn = QPushButton("图库 G")
+        self.gallery_btn.setObjectName("ModeBtn")
+        self.gallery_btn.setCheckable(True)
+        self.gallery_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.gallery_btn.setToolTip("大网格浏览、旗标星级挑片（G）")
+        self.gallery_btn.clicked.connect(lambda: self._set_mode("gallery"))
+        self.mode_develop_btn = QPushButton("修图 D")
+        self.mode_develop_btn.setObjectName("ModeBtn")
+        self.mode_develop_btn.setCheckable(True)
+        self.mode_develop_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.mode_develop_btn.setToolTip("单张精修：画布 + 参数面板（D）")
+        self.mode_develop_btn.clicked.connect(lambda: self._set_mode("develop"))
+        row1.addWidget(self.gallery_btn)
+        row1.addWidget(self.mode_develop_btn)
+        row1.addWidget(self._sep())
+
+        self.open_btn = self._tool_btn(
+            "导入 ▾", "打开文件夹或导入照片文件（Ctrl+O 文件夹 / Ctrl+I 文件）",
+            self._show_import_menu)
+        self._build_import_menu()
         row1.addWidget(self.open_btn)
         row1.addWidget(self._sep())
 
+        # 图库模式专属：AI 选片 / AI 标签（挑片阶段的能力）
+        self.rank_btn = self._tool_btn(
+            "🎯 AI 选片", "AI 批量挑片排序：看懂内容，重排并给理由（DeepSeek）",
+            self._ai_rank)
+        self.tag_btn = self._tool_btn(
+            "🏷 AI 标签", "AI 识别内容打标签，可搜索过滤（DeepSeek）",
+            self._ai_tag)
+        row1.addWidget(self.rank_btn)
+        row1.addWidget(self.tag_btn)
+
+        # 修图模式专属：一键修图 / AI 建议 / 指令 / 批量（修图阶段的能力）
         self.auto_btn = self._tool_btn(
             "⚡ 一键修图", "识别场景后自动给出曝光 / 白平衡 / 色彩 / 细节（A）",
             self._auto_develop, obj="PrimaryBtn")
-        row1.addWidget(self.auto_btn)
-
         self.ai_btn = self._tool_btn(
             "✨ AI 建议", "让 AI 看懂画面，给出调色建议（DeepSeek）",
-            self._ai_suggest, obj="HeroBtn")
-        row1.addWidget(self.ai_btn)
-
-        self.rank_btn = self._tool_btn(
-            "🎯 AI 选片", "AI 批量挑片排序：看懂内容，重排并给理由（DeepSeek）",
-            self._ai_rank, obj="HeroBtn")
-        row1.addWidget(self.rank_btn)
-
+            self._ai_suggest)
         self.cmd_btn = self._tool_btn(
             "💬 指令修图", "用一句话描述怎么调，AI 直接出参数（DeepSeek）",
-            self._ai_command, obj="HeroBtn")
-        row1.addWidget(self.cmd_btn)
-
+            self._ai_command)
         self.batch_btn = self._tool_btn(
             "🖨 批量修图", "对选中/全部照片逐个出 AI 建议并应用（DeepSeek）",
-            self._ai_batch, obj="HeroBtn")
+            self._ai_batch)
+        row1.addWidget(self.auto_btn)
+        row1.addWidget(self.ai_btn)
+        row1.addWidget(self.cmd_btn)
         row1.addWidget(self.batch_btn)
 
-        self.tag_btn = self._tool_btn(
-            "🏷 AI 标签", "AI 识别内容打标签，可搜索过滤（DeepSeek）",
-            self._ai_tag, obj="HeroBtn")
-        row1.addWidget(self.tag_btn)
-
         row1.addStretch(1)
+
+        self.settings_btn = self._tool_btn("⚙", "AI 设置（API Key）",
+                                           self._open_settings)
+        self.settings_btn.setFixedWidth(32)
+        row1.addWidget(self.settings_btn)
         outer.addLayout(row1)
 
-        # ---- 第二行：排序筛选 / 历史 / 对比与输出 ----
-        row2 = QHBoxLayout()
-        row2.setSpacing(7)
+        # ---- 第二行（图库）：排序 / 筛选 / 清理废片 ----
+        self.gallery_bar = QWidget()
+        gh = QHBoxLayout(self.gallery_bar)
+        gh.setContentsMargins(0, 0, 0, 0)
+        gh.setSpacing(7)
 
         sort_label = QLabel("排序")
         sort_label.setObjectName("HintText")
-        row2.addWidget(sort_label)
+        gh.addWidget(sort_label)
 
         self.sort_combo = QComboBox()
         self.sort_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -273,21 +337,32 @@ class MainWindow(QMainWindow):
         self.sort_combo.addItem("AI 推荐", "ai")
         self.sort_combo.setFixedWidth(104)
         self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
-        row2.addWidget(self.sort_combo)
+        gh.addWidget(self.sort_combo)
 
         self.blurry_only = QCheckBox("仅看糊片")
         self.blurry_only.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.blurry_only.stateChanged.connect(self._apply_filter)
-        row2.addWidget(self.blurry_only)
+        gh.addWidget(self.blurry_only)
 
         self.tag_search = QLineEdit()
         self.tag_search.setPlaceholderText("🔍 搜标签…")
         self.tag_search.setFixedWidth(160)
         self.tag_search.setClearButtonEnabled(True)
         self.tag_search.textChanged.connect(self._on_tag_search)
-        row2.addWidget(self.tag_search)
+        gh.addWidget(self.tag_search)
 
-        row2.addStretch(1)
+        gh.addStretch(1)
+
+        self.purge_btn = self._tool_btn("清理废片", "把标记的废片移入 _rejected 或删除",
+                                       self._purge_marked)
+        gh.addWidget(self.purge_btn)
+        outer.addWidget(self.gallery_bar)
+
+        # ---- 第二行（修图）：历史 / 对比 / 输出 ----
+        self.develop_bar = QWidget()
+        dh = QHBoxLayout(self.develop_bar)
+        dh.setContentsMargins(0, 0, 0, 0)
+        dh.setSpacing(7)
 
         self.undo_btn = self._tool_btn("↶", "撤销（Ctrl+Z）", self._undo)
         self.undo_btn.setFixedWidth(32)
@@ -295,34 +370,31 @@ class MainWindow(QMainWindow):
         self.redo_btn.setFixedWidth(32)
         self.reset_btn = self._tool_btn("复位", "清除当前照片全部调整（Ctrl+R）",
                                         self._reset_adjust)
-        row2.addWidget(self.undo_btn)
-        row2.addWidget(self.redo_btn)
-        row2.addWidget(self.reset_btn)
+        dh.addWidget(self.undo_btn)
+        dh.addWidget(self.redo_btn)
+        dh.addWidget(self.reset_btn)
 
-        self.settings_btn = self._tool_btn("⚙", "AI 设置（API Key）",
-                                           self._open_settings)
-        self.settings_btn.setFixedWidth(32)
-        row2.addWidget(self.settings_btn)
-
-        row2.addWidget(self._sep())
+        dh.addWidget(self._sep())
 
         self.compare_btn = self._tool_btn("分屏对比", "左右分屏看前后差异（分隔线可拖动）",
                                          self._toggle_compare, checkable=True)
-        row2.addWidget(self.compare_btn)
+        dh.addWidget(self.compare_btn)
+
+        self.sketch_btn = self._tool_btn(
+            "✏️ 线稿上色", "把照片拆成线稿，再按对话要求重新上色（五步可调）",
+            self._open_sketch, obj="HeroBtn")
+        dh.addWidget(self.sketch_btn)
 
         self.export_btn = self._tool_btn("导出", "按当前预设与调整批量导出 JPEG（Ctrl+E）",
                                         self._start_export)
-        row2.addWidget(self.export_btn)
+        dh.addWidget(self.export_btn)
 
         self.develop_btn = self._tool_btn("自动冲印", "交给 SpektraLab 冲印（胶片模拟）",
                                          self._open_develop)
-        row2.addWidget(self.develop_btn)
+        dh.addWidget(self.develop_btn)
 
-        self.purge_btn = self._tool_btn("清理废片", "把标记的废片移入 _rejected 或删除",
-                                       self._purge_marked)
-        row2.addWidget(self.purge_btn)
-
-        outer.addLayout(row2)
+        dh.addStretch(1)
+        outer.addWidget(self.develop_bar)
 
         self._update_history_buttons()
         return bar
@@ -399,6 +471,81 @@ class MainWindow(QMainWindow):
     # ---------------- 中间：画布 ----------------
 
     def _build_center(self) -> QWidget:
+        """中间区域：图库页（大网格挑选）↔ 修图页（画布调参）堆栈切换。"""
+        self.center_stack = QStackedWidget()
+        self.center_stack.addWidget(self._build_gallery_page())    # index 0
+        self.center_stack.addWidget(self._build_develop_page())    # index 1
+        return self.center_stack
+
+    # ---------------- 图库页：大网格 + 筛选条 ----------------
+
+    def _build_gallery_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("CanvasArea")
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+
+        # 顶部筛选条（图库专用，LR Library 风格）
+        bar = QFrame()
+        bar.setObjectName("GalleryFilterBar")
+        fh = QHBoxLayout(bar)
+        fh.setContentsMargins(14, 6, 14, 6)
+        fh.setSpacing(8)
+
+        fl = QLabel("旗标")
+        fl.setObjectName("HintText")
+        fh.addWidget(fl)
+        self.flag_filter = QComboBox()
+        self.flag_filter.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.flag_filter.addItem("全部", "all")
+        self.flag_filter.addItem("仅留用 (P)", "pick")
+        self.flag_filter.addItem("仅拒绝 (X)", "reject")
+        self.flag_filter.addItem("未标记", "none")
+        self.flag_filter.setFixedWidth(110)
+        self.flag_filter.currentIndexChanged.connect(self._apply_filter)
+        fh.addWidget(self.flag_filter)
+
+        rl = QLabel("星级")
+        rl.setObjectName("HintText")
+        fh.addWidget(rl)
+        self.rating_filter = QComboBox()
+        self.rating_filter.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.rating_filter.addItem("全部", 0)
+        self.rating_filter.addItem("★ 以上", 1)
+        self.rating_filter.addItem("★★ 以上", 2)
+        self.rating_filter.addItem("★★★ 以上", 3)
+        self.rating_filter.addItem("★★★★ 以上", 4)
+        self.rating_filter.addItem("★★★★★", 5)
+        self.rating_filter.setFixedWidth(110)
+        self.rating_filter.currentIndexChanged.connect(self._apply_filter)
+        fh.addWidget(self.rating_filter)
+
+        fh.addStretch(1)
+        hint = QLabel("双击照片进入修图（D）· G 返回图库 · P/X/U 旗标 · 0-5 星级")
+        hint.setObjectName("HintText")
+        fh.addWidget(hint)
+        v.addWidget(bar)
+
+        # 空状态 + 大网格
+        self.gallery_stack = QStackedWidget()
+        empty = QLabel("打开文件夹，或点「导入 ▾」开始挑选\nCtrl+O 打开文件夹 · Ctrl+I 导入文件")
+        empty.setObjectName("EmptyHint")
+        empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty.setWordWrap(True)
+        self.gallery_stack.addWidget(empty)                      # index 0
+
+        self.gallery_grid = ThumbnailGrid()
+        self.gallery_grid.card_clicked.connect(self._on_card_clicked)
+        self.gallery_grid.card_double_clicked.connect(self._on_gallery_double_clicked)
+        self.gallery_grid.selection_changed.connect(self._on_selection_changed)
+        self.gallery_stack.addWidget(self.gallery_grid)          # index 1
+        v.addWidget(self.gallery_stack, 1)
+        return page
+
+    # ---------------- 修图页：画布（直方图 + 分屏对比） ----------------
+
+    def _build_develop_page(self) -> QWidget:
         center = QWidget()
         center.setObjectName("CanvasArea")
         v = QVBoxLayout(center)
@@ -485,7 +632,7 @@ class MainWindow(QMainWindow):
 
         zh.addStretch(1)
 
-        hint = QLabel("滚轮缩放 · 按住 \\ 看原片 · ←/→ 切换 · 空格标记")
+        hint = QLabel("滚轮缩放 · 按住 \\ 看原片 · Tab 隐藏面板 · P/X/U 旗标 · 0-5 星级")
         hint.setObjectName("HintText")
         zh.addWidget(hint)
 
@@ -713,8 +860,16 @@ class MainWindow(QMainWindow):
         self.grid.card_clicked.connect(self._on_card_clicked)
         self.grid.selection_changed.connect(self._on_selection_changed)
         self.grid.navigate_requested.connect(self._navigate)
+        self.grid.order_changed.connect(self._on_filmstrip_order_changed)
+        self.grid.remove_requested.connect(self._remove_indices)
         v.addWidget(self.grid)
         return bar
+
+    def _on_filmstrip_order_changed(self):
+        """胶片条拖拽排序后，把顺序镜像到图库网格，两个视图保持一致。"""
+        if hasattr(self, "gallery_grid"):
+            self.gallery_grid.reorder(list(self.grid._order))
+        self._update_status_summary()
 
     def _build_statusbar(self) -> QFrame:
         bar = QFrame()
@@ -749,16 +904,41 @@ class MainWindow(QMainWindow):
         self._sc_left = sc(Qt.Key.Key_Left, lambda: self._navigate(-1))
         self._sc_right = sc(Qt.Key.Key_Right, lambda: self._navigate(1))
         self._sc_space = sc(Qt.Key.Key_Space, self._toggle_mark)
-        self._sc_delete = sc(Qt.Key.Key_Delete, self._purge_marked)
+        self._sc_delete = sc(Qt.Key.Key_Delete, self._on_delete_key)
         self._sc_undo = sc("Ctrl+Z", self._undo)
         self._sc_redo = sc("Ctrl+Shift+Z", self._redo)
         self._sc_redo2 = sc("Ctrl+Y", self._redo)
         self._sc_reset = sc("Ctrl+R", self._reset_adjust)
         self._sc_open = sc("Ctrl+O", self._choose_folder)
+        self._sc_import = sc("Ctrl+I", self._choose_files)
         self._sc_auto = sc("A", self._auto_develop)
         self._sc_export = sc("Ctrl+E", self._start_export)
-        self._sc_fit = sc("0", lambda: self.preview_image.set_fit())
-        self._sc_one = sc("1", lambda: self.preview_image.zoom_100())
+
+        # 缩放：Ctrl+0 适应窗口 / Ctrl+1 1:1（裸按键 0-5 留给星级）
+        self._sc_fit = sc("Ctrl+0", lambda: self.preview_image.set_fit())
+        self._sc_one = sc("Ctrl+1", lambda: self.preview_image.zoom_100())
+
+        # 旗标：P=Pick  /  X=Reject  /  U=清除
+        self._sc_pick = sc("P", lambda: self._set_flag("pick"))
+        self._sc_reject = sc("X", lambda: self._set_flag("reject"))
+        self._sc_clear_flag = sc("U", lambda: self._set_flag(None))
+
+        # 星级：0=清除 / 1-5=星级
+        self._sc_star = [
+            sc(Qt.Key.Key_0, lambda: self._set_rating(0)),
+            sc(Qt.Key.Key_1, lambda: self._set_rating(1)),
+            sc(Qt.Key.Key_2, lambda: self._set_rating(2)),
+            sc(Qt.Key.Key_3, lambda: self._set_rating(3)),
+            sc(Qt.Key.Key_4, lambda: self._set_rating(4)),
+            sc(Qt.Key.Key_5, lambda: self._set_rating(5)),
+        ]
+
+        # Tab 隐藏/显示左右面板（全画面预览）
+        self._sc_tab = sc(Qt.Key.Key_Tab, self._toggle_panels)
+
+        # 模式切换：G=图库 / D=修图
+        self._sc_gallery = sc("G", lambda: self._set_mode("gallery"))
+        self._sc_develop = sc("D", lambda: self._set_mode("develop"))
 
     # ---------------- 键盘：按住 \ 看原片 ----------------
 
@@ -781,10 +961,19 @@ class MainWindow(QMainWindow):
     # ============================================================
 
     def _choose_folder(self):
-        folder = QFileDialog.getExistingDirectory(
-            self, "选择照片文件夹", str(Path.home() / "Pictures"))
+        start = str(self.input_dir) if self.input_dir else str(Path.home() / "Pictures")
+        folder = QFileDialog.getExistingDirectory(self, "选择照片文件夹", start)
         if folder:
             self.load_folder(Path(folder))
+
+    def _choose_files(self):
+        """导入一张或多张照片文件，追加到当前列表（支持继续导入，不清空已有）。"""
+        start = str(self.input_dir) if self.input_dir else str(Path.home() / "Pictures")
+        exts = " ".join(f"*{e}" for e in sorted(SUPPORTED_EXT))
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "选择要导入的照片", start, f"照片文件（{exts}）")
+        if files:
+            self.load_files([Path(f) for f in files], append=True)
 
     def _stop_ai_workers(self, wait_ms: int = 0):
         """切换文件夹或关窗时停止后台 AI 线程，避免继续消耗 API 额度。
@@ -803,56 +992,101 @@ class MainWindow(QMainWindow):
                     pass
 
     def load_folder(self, folder: Path):
-        self._stop_ai_workers()          # 切文件夹前停掉后台 AI，防止旧批次继续跑
-        # 停掉上一次可能仍在运行的扫描，避免旧回调把缩略图/分数写到新卡片上
-        if self.scan_worker is not None and self.scan_worker.isRunning():
-            self.scan_worker.stop()
-            self.scan_worker.wait(800)
         files = sorted(
             p for p in folder.rglob("*")
             if p.suffix.lower() in SUPPORTED_EXT and p.is_file()
             and "_rejected" not in p.parts and "_enhanced" not in p.parts
+            and "_sketch" not in p.parts
         )
         if not files:
             QMessageBox.information(self, "没有照片",
                                     "该目录下未找到可识别的照片文件（支持 RAW 与 JPG）。")
             return
-
         self.input_dir = folder
-        self.files = files
-        self.items.clear()
-        self.marked.clear()
-        self.adjusts.clear()
-        self._history.clear()
-        self._redo_stack.clear()
-        self.current_index = None
-        self._tag_filter = ""
-        if hasattr(self, "tag_search"):
-            self.tag_search.blockSignals(True)
-            self.tag_search.clear()
-            self.tag_search.blockSignals(False)
+        self.load_files(files, append=False)
+
+    def load_files(self, files: list[Path], append: bool = False):
+        """加载一组照片。append=False 清空重建；append=True 追加（继续导入，不清空已有）。"""
+        self._stop_ai_workers()          # 导入前停掉后台 AI，防止旧批次继续跑
+        # 停掉上一次可能仍在运行的扫描，避免旧回调把缩略图/分数写到新卡片上
+        if self.scan_worker is not None and self.scan_worker.isRunning():
+            self.scan_worker.stop()
+            self.scan_worker.wait(800)
+
+        if append:
+            # 继续导入：跳过已在列表中的文件，index 从现有最大值之后延续
+            existing = {it["path"] for it in self.items.values()}
+            files = [p for p in files if p not in existing]
+            if not files:
+                self.status_text.setText("所选照片已在列表中，无新增。")
+                return
+            base_index = (max(self.items.keys()) + 1) if self.items else 0
+            if self.input_dir is None:
+                self.input_dir = files[0].parent
+        else:
+            base_index = 0
+            self.items.clear()
+            self.marked.clear()
+            self.adjusts.clear()
+            self._history.clear()
+            self._redo_stack.clear()
+            self.current_index = None
+            self._tag_filter = ""
+            if hasattr(self, "tag_search"):
+                self.tag_search.blockSignals(True)
+                self.tag_search.clear()
+                self.tag_search.blockSignals(False)
+            # 重置排序与筛选，避免上一个文件夹的状态残留到新列表
+            for combo in (getattr(self, "flag_filter", None),
+                          getattr(self, "rating_filter", None),
+                          getattr(self, "sort_combo", None)):
+                if combo is not None:
+                    combo.blockSignals(True)
+                    combo.setCurrentIndex(0)
+                    combo.blockSignals(False)
+            if hasattr(self, "blurry_only"):
+                self.blurry_only.blockSignals(True)
+                self.blurry_only.setChecked(False)
+                self.blurry_only.blockSignals(False)
+            self.grid.clear()
+            self.gallery_grid.clear()
+            self.files = []
+
         self._state_gen += 1
-        self._scan_gen = self._state_gen   # 扫描世代号：回调据此丢弃旧文件夹的过期结果
+        self._scan_gen = self._state_gen   # 扫描世代号：回调据此丢弃旧扫描的过期结果
+        self._scan_append = append
         self._view_dirty = True
-        self.grid.clear()
-        self._clear_preview()
-        self.preview_image.setText("正在扫描…")
-        self.mark_status.setText("")
-        self.mark_btn.setEnabled(False)
-        self._update_history_buttons()
+
+        if not append:
+            self._clear_preview()
+            self.preview_image.setText("正在扫描…")
+            self.mark_status.setText("")
+            self.mark_btn.setEnabled(False)
 
         self.open_btn.setEnabled(False)
         self.progress.setVisible(True)
         self.progress.setRange(0, len(files))
         self.progress.setValue(0)
-        self.status_text.setText(f"正在扫描 {len(files)} 张 RAW…")
+        prev = len(self.items)
+        if append:
+            self.status_text.setText(
+                f"正在追加扫描 {len(files)} 张（列表已有 {prev} 张）…")
+        else:
+            self.status_text.setText(f"正在扫描 {len(files)} 张 RAW…")
 
         for i, f in enumerate(files):
-            self.items[i] = {"path": f, "score": None, "blurry": False,
-                             "issues": [], "meta": {}}
-            self.grid.add_card(i, f.name)
+            idx = base_index + i
+            self.items[idx] = {"path": f, "score": None, "blurry": False,
+                               "issues": [], "meta": {},
+                               "flag": None, "rating": 0}
+            for g in self._all_grids():
+                g.add_card(idx, f.name)
+        self._update_gallery_empty()
 
-        self.scan_worker = ScanWorker(files)
+        self.files = [it["path"] for it in self.items.values()]
+        self._update_history_buttons()
+
+        self.scan_worker = ScanWorker(files, start_index=base_index)
         self.scan_worker.thumbnail_ready.connect(self._on_thumb_ready)
         self.scan_worker.progress.connect(self._on_scan_progress)
         self.scan_worker.finished_all.connect(self._on_scan_finished)
@@ -861,11 +1095,12 @@ class MainWindow(QMainWindow):
     def _on_thumb_ready(self, index, path, qimage, score, blurry, issues, meta):
         if self._state_gen != getattr(self, "_scan_gen", -1):
             return   # 已切换文件夹，丢弃过期扫描结果
-        card = self.grid._cards.get(index)
-        if card is None:
-            return
-        card.set_thumbnail(qimage)
-        card.set_score(score, blurry, meta.get("aesthetic"), meta.get("overall"))
+        for g in self._all_grids():
+            card = g._cards.get(index)
+            if card is None:
+                continue
+            card.set_thumbnail(qimage)
+            card.set_score(score, blurry, meta.get("aesthetic"), meta.get("overall"))
         self.items[index].update(score=score, blurry=blurry, issues=issues, meta=meta)
 
     def _on_scan_progress(self, done, total):
@@ -882,7 +1117,8 @@ class MainWindow(QMainWindow):
         self.open_btn.setEnabled(True)
         self.export_btn.setEnabled(True)
         self.develop_btn.setEnabled(True)
-        self._sort_by_score()
+        if not self._scan_append:
+            self._sort_by_score()           # 全新扫描按分排序；追加导入保持原顺序
         self._update_status_summary()
 
     # ---------------- 排序 / 过滤 ----------------
@@ -904,7 +1140,9 @@ class MainWindow(QMainWindow):
         if not valid:
             return
         valid.sort(key=lambda x: self._sort_value(x[1]), reverse=True)
-        self.grid.reorder([i for i, _ in valid])
+        order = [i for i, _ in valid]
+        for g in self._all_grids():
+            g.reorder(order)
 
     def _on_sort_changed(self, _):
         if (self.sort_combo.currentData() == "ai"
@@ -918,23 +1156,35 @@ class MainWindow(QMainWindow):
     def _apply_filter(self):
         only_blurry = self.blurry_only.isChecked()
         tag_q = (self._tag_filter or "").strip().lower()
+        flag_sel = (self.flag_filter.currentData()
+                    if hasattr(self, "flag_filter") else "all")
+        min_rating = (self.rating_filter.currentData()
+                      if hasattr(self, "rating_filter") else 0)
         for i, it in self.items.items():
-            card = self.grid._cards.get(i)
-            if card is None:
-                continue
             show = (not only_blurry) or it.get("blurry", False)
             if show and tag_q:
                 tags = it.get("tags") or []
                 hay = (" ".join(tags) + " " + str(it.get("path", ""))).lower()
                 show = tag_q in hay
-            card.setVisible(show)
+            if show and flag_sel == "pick":
+                show = it.get("flag") == "pick"
+            elif show and flag_sel == "reject":
+                show = it.get("flag") == "reject"
+            elif show and flag_sel == "none":
+                show = not it.get("flag")
+            if show and min_rating:
+                show = (it.get("rating") or 0) >= min_rating
+            for g in self._all_grids():
+                card = g._cards.get(i)
+                if card is not None:
+                    card.setVisible(show)
 
     # ============================================================
     # 选择 / 预览调度
     # ============================================================
 
     def _on_selection_changed(self, _indices):
-        sel = self.grid.selected_indices()
+        sel = self._active_grid().selected_indices()
         if sel:
             all_marked = all(i in self.marked for i in sel)
             self.mark_btn.setText("取消标记（空格）" if all_marked
@@ -1288,7 +1538,7 @@ class MainWindow(QMainWindow):
     # ============================================================
 
     def _auto_develop(self):
-        sel = self.grid.selected_indices()
+        sel = self._active_grid().selected_indices()
         if not sel and self.current_index is not None:
             sel = [self.current_index]
         if not sel:
@@ -1362,6 +1612,15 @@ class MainWindow(QMainWindow):
 
     def _open_settings(self):
         AISettingsDialog(self).exec()
+
+    def _open_sketch(self):
+        """打开线稿工作台：当前照片 → 线稿 → 对话上色 → 风格化（分五步确认）。"""
+        if self.current_index is None or self.current_index not in self.items:
+            QMessageBox.information(self, "线稿上色",
+                                    "先在胶片条或图库里选一张照片，再打开线稿工作台。")
+            return
+        path = self.items[self.current_index]["path"]
+        SketchDialog(path, self).exec()
 
     def _film_style_map(self) -> tuple[list[str], dict[str, str]]:
         """返回 (可选风格显示名列表, 显示名→内部名映射)，供 AI 推荐并套用。"""
@@ -1452,7 +1711,7 @@ class MainWindow(QMainWindow):
         if not self.items:
             QMessageBox.information(self, "AI 选片", "请先打开文件夹。")
             return
-        selected = self.grid.selected_indices()
+        selected = self._active_grid().selected_indices()
         candidates = selected if len(selected) >= 2 else sorted(self.items.keys())
         if len(candidates) < 2:
             QMessageBox.information(self, "AI 选片", "至少需要 2 张照片才能排序。")
@@ -1493,8 +1752,9 @@ class MainWindow(QMainWindow):
 
         rank_map = {idx: self.items[idx]["ai_rank"]
                     for idx in ordered if idx in self.items}
-        self.grid.apply_ai_ranks(rank_map, reasons)
-        self.grid.reorder(ordered)
+        for g in self._all_grids():
+            g.apply_ai_ranks(rank_map, reasons)
+            g.reorder(ordered)
 
         self.sort_combo.blockSignals(True)
         ai_row = self.sort_combo.findData("ai")
@@ -1529,7 +1789,7 @@ class MainWindow(QMainWindow):
         if not self.items:
             QMessageBox.information(self, "AI 指令修图", "请先打开文件夹。")
             return
-        sel = self.grid.selected_indices()
+        sel = self._active_grid().selected_indices()
         hint = f"当前已选中 {len(sel)} 张，可勾选批量执行。" if len(sel) >= 2 else ""
         dlg = AICommandDialog(hint, self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -1616,7 +1876,7 @@ class MainWindow(QMainWindow):
         if not self.items:
             QMessageBox.information(self, "AI 批量修图", "请先打开文件夹。")
             return
-        sel = self.grid.selected_indices()
+        sel = self._active_grid().selected_indices()
         candidates = sel if sel else sorted(self.items.keys())
         if len(candidates) < 2:
             QMessageBox.information(self, "AI 批量修图", "至少需要 2 张照片。")
@@ -1691,7 +1951,7 @@ class MainWindow(QMainWindow):
         if not self.items:
             QMessageBox.information(self, "AI 标签", "请先打开文件夹。")
             return
-        sel = self.grid.selected_indices()
+        sel = self._active_grid().selected_indices()
         candidates = sel if sel else sorted(self.items.keys())
         if len(candidates) > 100:
             ans = QMessageBox.question(
@@ -1728,7 +1988,8 @@ class MainWindow(QMainWindow):
             return
         it["tags"] = list(tags)
         it["caption"] = caption
-        self.grid.apply_tags({idx: list(tags)}, {idx: caption})
+        for g in self._all_grids():
+            g.apply_tags({idx: list(tags)}, {idx: caption})
 
     def _on_tag_progress(self, done: int, total: int):
         self.status_text.setText(f"AI 打标签：{done} / {total}")
@@ -1820,7 +2081,8 @@ class MainWindow(QMainWindow):
                                     + ("（原片像素）" if is_original else ""))
 
     def _navigate(self, delta: int):
-        order = self.grid.visible_order()
+        g = self._active_grid()
+        order = g.visible_order()
         if not order:
             return
         cur = self.current_index
@@ -1830,34 +2092,148 @@ class MainWindow(QMainWindow):
             pos = 0 if delta > 0 else len(order) - 1
         pos = max(0, min(len(order) - 1, pos))
         idx = order[pos]
-        self.grid.select_single(idx)
+        g.select_single(idx)
         self.current_index = idx
         self._view_dirty = True
         self._sync_adjust_panel()
         self._update_preview_meta(self.items.get(idx) or {})
         self._schedule_preview(delay_draft=0, delay_final=280)
-        self.grid.ensure_visible(idx)
+        g.ensure_visible(idx)
 
     # ============================================================
-    # 废片标记 / 清理
+    # 模式切换（图库 ↔ 修图，LR Library/Develop 逻辑）
+    # ============================================================
+
+    def _all_grids(self):
+        """两个缩略图视图：修图模式底部胶片条 + 图库模式大网格。"""
+        return (self.grid, self.gallery_grid)
+
+    def _active_grid(self):
+        return self.gallery_grid if self.mode == "gallery" else self.grid
+
+    def _apply_mode_visibility(self):
+        is_gallery = self.mode == "gallery"
+        self.center_stack.setCurrentIndex(0 if is_gallery else 1)
+        self.left_panel.setVisible(not is_gallery)
+        self.right_panel.setVisible(not is_gallery)
+        self.filmstrip_frame.setVisible(not is_gallery)
+        self.gallery_btn.setChecked(is_gallery)
+        self.mode_develop_btn.setChecked(not is_gallery)
+        # 工具栏按模式重排（阶段三）：能力归位到所属模式
+        self.gallery_bar.setVisible(is_gallery)
+        self.develop_bar.setVisible(not is_gallery)
+        for b in (self.rank_btn, self.tag_btn):
+            b.setVisible(is_gallery)
+        for b in (self.auto_btn, self.ai_btn, self.cmd_btn, self.batch_btn):
+            b.setVisible(not is_gallery)
+
+    def _set_mode(self, mode: str):
+        mode = "gallery" if mode == "gallery" else "develop"
+        if mode == self.mode:
+            return
+        src = self._active_grid()
+        self.mode = mode
+        self._apply_mode_visibility()
+        # 选中状态同步到目标视图（多选 + 锚点一并带过去）
+        dst = self._active_grid()
+        if dst is not src:
+            sel = src.selected_indices()
+            if sel:
+                dst.set_selection(sel, anchor=src.current_index())
+            elif (self.current_index is not None
+                  and self.current_index in dst._cards):
+                dst.select_single(self.current_index)
+
+    def _on_gallery_double_clicked(self, index: int):
+        """图库双击 → 带着这张照片进入修图模式。"""
+        self.current_index = index
+        self._view_dirty = True
+        self._sync_adjust_panel()
+        self._update_preview_meta(self.items.get(index) or {})
+        self._schedule_preview(delay_draft=0, delay_final=280)
+        self._set_mode("develop")
+
+    def _update_gallery_empty(self):
+        """无照片时图库显示空状态提示。"""
+        if hasattr(self, "gallery_stack"):
+            self.gallery_stack.setCurrentIndex(1 if self.items else 0)
+
+    # ============================================================
+    # 旗标 / 星级（Lightroom 风格：P=Pick / X=Reject / U=清除 / 0-5=星级）
+    # ============================================================
+
+    def _selected_or_current(self) -> list[int]:
+        sel = self._active_grid().selected_indices()
+        if sel:
+            return sel
+        if self.current_index is not None:
+            return [self.current_index]
+        return []
+
+    def _set_flag(self, flag):
+        """批量设置选中照片的旗标（pick / reject / None）。"""
+        sel = self._selected_or_current()
+        if not sel:
+            return
+        for i in sel:
+            it = self.items.get(i)
+            if it is None:
+                continue
+            it["flag"] = flag
+            # 同步维护 self.marked（reject ≈ 旧的"废片"）
+            if flag == "reject":
+                self.marked.add(i)
+            else:
+                self.marked.discard(i)
+            for g in self._all_grids():
+                card = g._cards.get(i)
+                if card is None:
+                    continue
+                card.set_flag(flag)
+                # reject 时保留既有 marked 徽章（兼容旧 UI）
+                card.set_marked(flag == "reject")
+        self._update_mark_status()
+
+    def _set_rating(self, rating: int):
+        """批量设置选中照片的星级（0=清除 / 1–5）。"""
+        sel = self._selected_or_current()
+        if not sel:
+            return
+        r = max(0, min(5, int(rating)))
+        for i in sel:
+            it = self.items.get(i)
+            if it is None:
+                continue
+            it["rating"] = r
+            for g in self._all_grids():
+                card = g._cards.get(i)
+                if card is not None:
+                    card.set_rating(r)
+
+    # ============================================================
+    # Tab：隐藏 / 显示左右面板（全画面预览）
+    # ============================================================
+
+    def _toggle_panels(self):
+        if self.mode != "develop":
+            return   # 图库模式没有参数面板
+        now_hidden = not self.left_panel.isVisible()
+        self.left_panel.setVisible(now_hidden)
+        self.right_panel.setVisible(now_hidden)
+
+    # ============================================================
+    # 废片标记 / 清理（兼容旧的空格键；同时触发 reject 旗标）
     # ============================================================
 
     def _toggle_mark(self):
-        sel = self.grid.selected_indices()
+        sel = self._active_grid().selected_indices()
         if not sel:
             sel = [self.current_index] if self.current_index is not None else []
         if not sel:
             return
-        make_marked = any(i not in self.marked for i in sel)
-        for i in sel:
-            card = self.grid._cards.get(i)
-            if make_marked:
-                self.marked.add(i)
-            else:
-                self.marked.discard(i)
-            if card is not None:
-                card.set_marked(make_marked)
-        self._update_mark_status()
+        # toggle：全部 reject → 清除 ；否则 → 全部 reject
+        any_clear = any(self.items.get(i, {}).get("flag") != "reject" for i in sel)
+        self._set_flag("reject" if any_clear else None)
         self._on_selection_changed(None)
 
     def _update_mark_status(self):
@@ -1917,7 +2293,9 @@ class MainWindow(QMainWindow):
             self.items.pop(i, None)
             self.marked.discard(i)
             self.adjusts.pop(i, None)
-        self.grid.remove_cards(removed)
+        for g in self._all_grids():
+            g.remove_cards(removed)
+        self._update_gallery_empty()
         self.files = [it["path"] for it in self.items.values()]
 
         if self.current_index in removed:
@@ -1932,6 +2310,49 @@ class MainWindow(QMainWindow):
         if errors:
             QMessageBox.warning(self, "部分文件处理失败",
                                 "以下文件未能处理：\n" + "\n".join(errors[:10]))
+
+    def _on_delete_key(self):
+        """Delete 键：有选中则从列表移除选中；否则清理已标记废片。"""
+        sel = self._active_grid().selected_indices()
+        if sel:
+            self._remove_indices(sel)
+        else:
+            self._purge_marked()
+
+    def _remove_indices(self, indices):
+        """从列表移除选中照片（不删除磁盘文件），供 Delete 键与右键菜单调用。"""
+        indices = [i for i in indices if i in self.items]
+        if not indices:
+            return
+        for i in indices:
+            self.items.pop(i, None)
+            self.marked.discard(i)
+            self.adjusts.pop(i, None)
+        for g in self._all_grids():
+            g.remove_cards(indices)
+        self._update_gallery_empty()
+        self.files = [it["path"] for it in self.items.values()]
+
+        if self.current_index not in self.items:
+            remaining = self._active_grid().visible_order()
+            if remaining:
+                self.current_index = remaining[0]
+                self._active_grid().select_single(self.current_index)
+                self._view_dirty = True
+                self._sync_adjust_panel()
+                self._update_preview_meta(self.items.get(self.current_index) or {})
+                self._schedule_preview(delay_draft=0, delay_final=280)
+            else:
+                self.current_index = None
+                self._clear_preview()
+
+        self._update_mark_status()
+        self._update_status_summary()
+        if not self.items:
+            if self.export_btn.isEnabled():
+                self.export_btn.setEnabled(False)
+            if self.develop_btn.isEnabled():
+                self.develop_btn.setEnabled(False)
 
     def _update_status_summary(self):
         total = len(self.items)
@@ -1949,9 +2370,9 @@ class MainWindow(QMainWindow):
         if self.scan_worker is not None and self.scan_worker.isRunning():
             QMessageBox.information(self, "正在扫描", "照片还在扫描中，扫描完成后即可冲印。")
             return
-        indices = self.grid.selected_indices()
+        indices = self._active_grid().selected_indices()
         if not indices:
-            indices = [i for i in self.grid._order if i in self.items]
+            indices = [i for i in self._active_grid()._order if i in self.items]
         paths = [self.items[i]["path"] for i in indices
                  if i in self.items and i not in self.marked]
         if not paths:
@@ -1972,7 +2393,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "没有照片", "请先打开并扫描照片文件夹。")
             return
 
-        ordered = [i for i in self.grid._order
+        ordered = [i for i in self._active_grid()._order
                    if i in self.items and i not in self.marked]
         targets = [self.items[i]["path"] for i in ordered]
         if not targets:
